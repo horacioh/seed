@@ -33,8 +33,13 @@ async function readStdin() {
   return readStdinSync()
 }
 
-function threadSummary(t) {
-  return {
+function threadSummary(t, state) {
+  const prShape = state?.prShape === 'open-only'
+  let pullRequests = t.pullRequests ?? []
+  if (prShape) {
+    pullRequests = pullRequests.filter((p) => p.state === 'open').slice(0, 5)
+  }
+  const out = {
     threadId: t.threadId,
     projectId: t.projectId,
     title: t.title,
@@ -46,10 +51,20 @@ function threadSummary(t) {
     runtimeMode: t.runtimeMode ?? 'full-access',
     settled: t.settled ?? false,
     settledAt: t.settledAt ?? null,
-    pullRequests: t.pullRequests ?? [],
+    pullRequests,
     createdAt: t.createdAt ?? '2026-01-01T00:00:00.000Z',
     updatedAt: t.updatedAt ?? '2026-01-01T00:00:00.000Z',
   }
+  if (prShape) {
+    // For list, use the thread's stored pullRequests for counts. A per-thread `showPullRequests`
+    // override only affects `thread show`, not `thread list`. A stack-dismissed PR is still
+    // listed (it appears in pullRequests) but is not counted as open.
+    const all = t.pullRequests ?? []
+    out.pullRequestCount = all.length
+    out.openPullRequestCount = all.filter((p) => p.state === 'open' && p.source !== 'stack-dismissed').length
+    out.linkedPullRequest = null
+  }
+  return out
 }
 
 const argv = process.argv.slice(2)
@@ -93,7 +108,7 @@ async function main() {
       // It is unverified whether the real `thread list` hides archived threads.
       .filter((t) => !t.archived)
       .filter((t) => !project || t.projectId === project)
-      .map(threadSummary)
+      .map((t) => threadSummary(t, state))
     if (flags.json) {
       process.stdout.write(JSON.stringify(threads))
     } else {
@@ -102,6 +117,12 @@ async function main() {
     return
   }
   if (sub === 'show') {
+    // Test hook: a top-level showFail flag makes `thread show` fail with a connection error,
+    // modelling a transient t3 serve outage. `thread list` is unaffected.
+    if (state.showFail === true) {
+      process.stderr.write('connect ECONNREFUSED 127.0.0.1:3773\n')
+      process.exit(1)
+    }
     const threadId = positional[2]
     const t = state.threads[threadId]
     if (!t) {
@@ -110,6 +131,22 @@ async function main() {
     }
     const messages = t.messages ?? []
     const n = flags.messages ? parseInt(flags.messages, 10) : 5
+    const prShape = state.prShape === 'open-only'
+    let pullRequests = t.pullRequests ?? []
+    let pullRequestCount
+    let openPullRequestCount
+    let linkedPullRequest
+    if (prShape) {
+      // A per-thread `showPullRequests` override lets `thread show` return a different PR set than
+      // `thread list` (used to model a PR that merged before the first poll). When set, the show
+      // output uses this array for both the listed PRs and the counts; list still uses the
+      // thread's stored pullRequests. A stack-dismissed PR is listed but not counted as open.
+      const all = Array.isArray(t.showPullRequests) ? t.showPullRequests : t.pullRequests ?? []
+      pullRequests = all.filter((p) => p.state === 'open').slice(0, 5)
+      pullRequestCount = all.length
+      openPullRequestCount = all.filter((p) => p.state === 'open' && p.source !== 'stack-dismissed').length
+      linkedPullRequest = null
+    }
     const out = {
       thread: {
         threadId: t.threadId,
@@ -126,7 +163,7 @@ async function main() {
         worktreePath: t.worktreePath ?? null,
         runCount: t.runCount ?? 1,
         pendingRequestCount: t.pendingRequestCount ?? 0,
-        pullRequests: t.pullRequests ?? [],
+        pullRequests,
         settled: t.settled ?? false,
         settledAt: t.settledAt ?? null,
         archived: t.archived ?? false,
@@ -134,6 +171,11 @@ async function main() {
         updatedAt: t.updatedAt ?? '2026-01-01T00:00:00.000Z',
       },
       messages: messages.slice(-n),
+    }
+    if (prShape) {
+      out.thread.pullRequestCount = pullRequestCount
+      out.thread.openPullRequestCount = openPullRequestCount
+      out.thread.linkedPullRequest = linkedPullRequest
     }
     if (flags.json) {
       process.stdout.write(JSON.stringify(out))
