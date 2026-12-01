@@ -13,7 +13,7 @@ import {execFile} from 'node:child_process'
 import {createReadStream} from 'node:fs'
 import {Readable} from 'node:stream'
 
-const SERVER_VERSION = '0.2.0'
+const SERVER_VERSION = '0.3.0'
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05'])
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 const CLI_TIMEOUT_MS = 60_000
@@ -51,6 +51,20 @@ const NOTIFY_EVENTS_SCHEMA = {
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
+// Accept a JSON argv array (e.g. ["node","/path/fake-t3.mjs"]) or a single binary name on PATH.
+function parseBin(raw, fallback) {
+  let bin = raw ?? fallback
+  try {
+    const parsed = JSON.parse(bin)
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string') && parsed.length > 0) {
+      return parsed
+    }
+  } catch {
+    // not JSON — treat as a single binary name on PATH
+  }
+  return bin
+}
+
 function parseConfig(env = process.env) {
   const token = env.T3_MCP_TOKEN
   if (!token) throw new Error('T3_MCP_TOKEN is required (Bearer token for /mcp)')
@@ -59,16 +73,8 @@ function parseConfig(env = process.env) {
     .map((s) => s.trim())
     .filter(Boolean)
   if (projects.length === 0) throw new Error('T3_MCP_PROJECTS is required (comma-separated T3 project ids)')
-  let t3Bin = env.T3_MCP_T3_BIN ?? 't3'
-  // Accept a JSON argv array so tests can point at a fake CLI: ["node","/path/fake-t3.mjs"]
-  try {
-    const parsed = JSON.parse(t3Bin)
-    if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string') && parsed.length > 0) {
-      t3Bin = parsed
-    }
-  } catch {
-    // not JSON — treat as a single binary name on PATH
-  }
+  const t3Bin = parseBin(env.T3_MCP_T3_BIN, 't3')
+  const ghBin = parseBin(env.T3_MCP_GH_BIN, 'gh')
   const webhookPrefixes = (env.T3_MCP_WEBHOOK_PREFIXES ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -104,6 +110,8 @@ function parseConfig(env = process.env) {
     artifactMaxFileBytes,
     pollSecs: parseInt(env.T3_MCP_POLL_SECS ?? '15', 10),
     prPollSecs: parsePositiveInt(env.T3_MCP_PR_POLL_SECS, '60', 'T3_MCP_PR_POLL_SECS'),
+    ghBin,
+    ghRecheckSecs: parsePositiveInt(env.T3_MCP_GH_RECHECK_SECS, '300', 'T3_MCP_GH_RECHECK_SECS'),
   }
 }
 
@@ -160,18 +168,20 @@ function timingSafeEqualStr(a, b) {
 
 let inflightCli = 0
 
-function runCli(cfg, args, opts = {}) {
+// Generalized binary runner sharing the inflight limiter. `bin` is a JSON argv array or a name on PATH.
+// `label` is used in error text (e.g. 't3', 'gh').
+function runBin(bin, label, args, opts = {}) {
   return new Promise((resolve, reject) => {
     if (inflightCli >= MAX_INFLIGHT_CLI) {
       reject(new Error('too many concurrent CLI calls'))
       return
     }
     inflightCli += 1
-    const bin = Array.isArray(cfg.t3Bin) ? cfg.t3Bin[0] : cfg.t3Bin
-    const baseArgs = Array.isArray(cfg.t3Bin) ? cfg.t3Bin.slice(1) : []
+    const exe = Array.isArray(bin) ? bin[0] : bin
+    const baseArgs = Array.isArray(bin) ? bin.slice(1) : []
     const fullArgs = [...baseArgs, ...args]
     const child = execFile(
-      bin,
+      exe,
       fullArgs,
       {timeout: CLI_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, windowsHide: true},
       (err, stdout, stderr) => {
@@ -180,7 +190,7 @@ function runCli(cfg, args, opts = {}) {
           const code = err.code ?? 'exit'
           const trimmedStderr = (stderr ?? '').slice(0, MAX_STDERR_BYTES).trim()
           const msg = trimmedStderr || err.message || 'CLI error'
-          reject(new Error(`t3 ${args[0] ?? ''} failed (${code}): ${msg}`))
+          reject(new Error(`${label} ${args[0] ?? ''} failed (${code}): ${msg}`))
           return
         }
         resolve({stdout, stderr})
@@ -194,12 +204,27 @@ function runCli(cfg, args, opts = {}) {
   })
 }
 
+// Run the T3 CLI. Error text: `t3 <args[0]> failed (...)`.
+function runCli(cfg, args, opts = {}) {
+  return runBin(cfg.t3Bin, 't3', args, opts)
+}
+
 async function cliJson(cfg, args, opts) {
   const {stdout} = await runCli(cfg, args, opts)
   try {
     return JSON.parse(stdout)
   } catch {
     throw new Error(`t3 ${args[0] ?? ''}: unparseable output`)
+  }
+}
+
+// Run `gh` and parse JSON output. Error text: `gh <args[0]>: unparseable output`.
+async function ghJson(cfg, args) {
+  const {stdout} = await runBin(cfg.ghBin, 'gh', args)
+  try {
+    return JSON.parse(stdout)
+  } catch {
+    throw new Error(`gh ${args[0] ?? ''}: unparseable output`)
   }
 }
 
@@ -791,6 +816,79 @@ function buildPrMergedPayload(thread, pr, allPrs, project) {
   }
 }
 
+// ─── GitHub helpers (read-only `gh pr view` / `gh pr list`) ──────────────────
+
+// Map a GitHub `state` string to the T3-style state used in payloads.
+function ghStateMap(s) {
+  if (s === 'MERGED') return 'merged'
+  if (s === 'CLOSED') return 'closed'
+  if (s === 'OPEN') return 'open'
+  throw new Error(`gh: unexpected state ${JSON.stringify(s)}`)
+}
+
+// `gh pr view <url> --json state,mergedAt` → 'merged' | 'closed' | 'open'.
+async function ghPrState(cfg, pr) {
+  const obj = await ghJson(cfg, ['pr', 'view', pr.url, '--json', 'state,mergedAt'])
+  return ghStateMap(obj?.state)
+}
+
+// `gh pr list --repo <repoArg> --head <branch> --state all ...` → array of
+// {host, repository, number, url, state, createdAt} kept only where headRefName === branch.
+// repoArg = repository when host is github.com, else <host>/<repository>.
+async function ghPrsForBranch(cfg, repo, branch) {
+  const repoArg = repo.host === 'github.com' ? repo.repository : `${repo.host}/${repo.repository}`
+  const arr = await ghJson(cfg, [
+    'pr',
+    'list',
+    '--repo',
+    repoArg,
+    '--head',
+    branch,
+    '--state',
+    'all',
+    '--limit',
+    '20',
+    '--json',
+    'number,url,state,createdAt,headRefName',
+  ])
+  const list = Array.isArray(arr) ? arr : []
+  return list
+    .filter((p) => p && p.headRefName === branch)
+    .map((p) => ({
+      host: repo.host,
+      repository: repo.repository,
+      number: p.number,
+      url: p.url,
+      state: ghStateMap(p.state),
+      createdAt: p.createdAt ?? '',
+    }))
+}
+
+// Identity key for a known PR entry: lowercased host|repository|number.
+function prIdentityKey(p) {
+  return `${(p.host ?? '').toLowerCase()}|${(p.repository ?? '').toLowerCase()}|${p.number}`
+}
+
+// True when the thread carries the v0.1.11 counts (both pullRequestCount and openPullRequestCount
+// are integers). The legacy code path runs otherwise.
+function hasCounts(thread) {
+  return Number.isInteger(thread?.pullRequestCount) && Number.isInteger(thread?.openPullRequestCount)
+}
+
+// Unique {host, repository} over a list of PR-like items, deduped on lowercased host|repository.
+function uniqueRepos(prs) {
+  const seen = new Set()
+  const out = []
+  for (const p of prs) {
+    if (!p || typeof p.repository !== 'string' || !p.repository) continue
+    const k = `${(p.host ?? '').toLowerCase()}|${p.repository.toLowerCase()}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push({host: p.host ?? '', repository: p.repository})
+  }
+  return out
+}
+
 async function prPollLoop(cfg) {
   if (state.prPollRunning) return
   state.prPollRunning = true
@@ -819,9 +917,12 @@ async function prPollLoop(cfg) {
       for (const t of threads) {
         if (t && typeof t.threadId === 'string') byThread.set(t.threadId, t)
       }
+      // Per-project repos = unique {host, repository} over associatedPrs of every thread in the list.
+      // Used by the counts-path branch fallback to look up PRs by the thread's branch.
+      const projectRepos = uniqueRepos(threads.flatMap((t) => associatedPrs(t)))
       for (const sub of subs) {
         try {
-          await prPollOne(cfg, sub, byThread, shown)
+          await prPollOne(cfg, sub, byThread, shown, projectRepos)
         } catch (err) {
           log('warn', `pr-poll thread=${sub.threadId} error: ${err.message}`)
         }
@@ -832,7 +933,7 @@ async function prPollLoop(cfg) {
   }
 }
 
-async function prPollOne(cfg, sub, byThread, shown) {
+async function prPollOne(cfg, sub, byThread, shown, projectRepos) {
   const key = prWatchKey(sub.threadId, sub.url)
   // Identity-safe: bail if the sub was replaced or removed before we start.
   if (state.prWatches.get(key) !== sub) return
@@ -873,6 +974,15 @@ async function prPollOne(cfg, sub, byThread, shown) {
     if (!projectId || !cfg.projects.includes(projectId)) return
     thread = t
   }
+  if (state.prWatches.get(key) !== sub) return
+
+  // Counts path: T3 ≥ 0.1.11 lists only open PRs and adds pullRequestCount/openPullRequestCount.
+  // Legacy path (no integer counts) keeps the exact existing behavior.
+  if (hasCounts(thread)) {
+    await prPollOneCounts(cfg, sub, thread, shown, projectRepos)
+    return
+  }
+
   const prs = associatedPrs(thread)
   // Detect newly-merged PRs and enqueue pending deliveries with frozen bodies.
   let added = false
@@ -889,9 +999,260 @@ async function prPollOne(cfg, sub, byThread, shown) {
     // Persist before the first POST so retries and restarts send identical bytes.
     await persistPrWatches(cfg)
   }
-  // Deliver pending oldest first.
+  await deliverPending(cfg, sub, key)
+  if (state.prWatches.get(key) !== sub) return
+  // After delivering: if pending is empty, ≥1 associated PR, every one merged or closed, and ≥1 merged,
+  // remove the sub. A sub with only closed PRs, or no PRs, stays armed so a replacement PR is caught.
+  if (sub.pending.length === 0 && prs.length >= 1) {
+    const anyMerged = prs.some((p) => p.state === 'merged')
+    const allDone = prs.every((p) => p.state === 'merged' || p.state === 'closed')
+    if (anyMerged && allDone) {
+      log('info', `pr-poll all associated PRs merged/closed thread=${sub.threadId}; removing sub`)
+      state.prWatches.delete(key)
+      await persistPrWatches(cfg)
+    }
+  }
+}
+
+// Counts path: T3 lists only open PRs, so we remember each PR while it's listed and confirm
+// merges on GitHub via `gh pr view` / `gh pr list --head`. See README for the full model.
+async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
+  const key = prWatchKey(sub.threadId, sub.url)
+  const now = Date.now()
+  const listed = associatedPrs(thread)
+  const knownBy = new Map((sub.known ?? []).map((p) => [prIdentityKey(p), p]))
+  let changed = false
+  let ghFailed = false
+
+  // a. Learn from T3's listed open PRs.
+  for (const p of listed) {
+    const idk = prIdentityKey(p)
+    const existing = knownBy.get(idk)
+    if (!existing) {
+      knownBy.set(idk, {
+        host: p.host ?? '',
+        repository: p.repository ?? '',
+        number: p.number,
+        url: p.url,
+        source: p.source ?? '',
+        state: p.state ?? 'open',
+        listed: true,
+        ghCheckedAt: now,
+      })
+      changed = true
+    } else if (existing.state !== 'merged') {
+      // Take T3's state unless merged is sticky.
+      const next = p.state ?? 'open'
+      if (existing.state !== next) {
+        existing.state = next
+        changed = true
+      }
+      if (!existing.listed) {
+        existing.listed = true
+        changed = true
+      }
+    } else if (!existing.listed) {
+      existing.listed = true
+      changed = true
+    }
+  }
+
+  // b. GitHub checks for known entries still 'open'.
+  for (const p of knownBy.values()) {
+    if (state.prWatches.get(key) !== sub) return
+    if (p.state !== 'open') continue
+    const wasListed = p.listed === true
+    const absent = !listed.some((l) => prIdentityKey(l) === prIdentityKey(p))
+    const due = now - (p.ghCheckedAt ?? 0) >= cfg.ghRecheckSecs * 1000
+    let shouldCheck = false
+    if (wasListed && absent) {
+      // Transition: T3 stopped listing it. Check now.
+      shouldCheck = true
+    } else if (due) {
+      // Periodic recheck (covers T3 lag and the 5-PR cap).
+      shouldCheck = true
+    }
+    if (!shouldCheck) continue
+    let st
+    try {
+      st = await ghPrState(cfg, p)
+    } catch (err) {
+      // A gh failure for one PR must not starve the others: log, mark the cycle as gh-failed
+      // (which skips the fallback), and continue to the next due PR.
+      log('warn', `pr-poll gh pr view failed thread=${sub.threadId} pr=${p.number}: ${err.message}`)
+      ghFailed = true
+      continue
+    }
+    if (state.prWatches.get(key) !== sub) return
+    p.ghCheckedAt = now
+    p.state = st
+    // Only flip listed=false after a successful transition check.
+    if (wasListed && absent) p.listed = false
+    changed = true
+  }
+
+  // c. Fallback for PRs T3 counts but t3-mcp never saw open (merged before subscribing, or
+  // opened and merged between polls). Only when no gh failure this cycle.
+  const pullRequestCount = thread.pullRequestCount ?? 0
+  const openPullRequestCount = thread.openPullRequestCount ?? 0
+  const knownArr = [...knownBy.values()]
+  const terminal = knownArr.filter((p) => p.state === 'merged' || p.state === 'closed').length
+  const unseen = pullRequestCount - openPullRequestCount - terminal
+  const sig = `${pullRequestCount}/${openPullRequestCount}`
+  if (!ghFailed && unseen > 0 && sub.fallbackSig !== sig) {
+    const repos = uniqueRepos([...knownArr, ...projectRepos])
+    if (repos.length === 0) {
+      // No repos to query — retry next cycle (no gh calls).
+    } else {
+      let branch = thread.branch ?? null
+      let showFailed = false
+      if (!branch) {
+        // Reuse the per-cycle shown cache for the show fallback.
+        let cached = shown.get(sub.threadId)
+        if (!cached) {
+          let data
+          try {
+            data = await showThread(cfg, sub.threadId, 1)
+          } catch (err) {
+            const msg = err.message ?? ''
+            if (/is no longer available/.test(msg)) {
+              cached = {gone: true}
+            } else {
+              log('warn', `pr-poll thread=${sub.threadId} show failed: ${err.message}`)
+              cached = {error: true}
+            }
+          }
+          if (!cached) {
+            const t = data?.thread
+            cached = t ? {thread: t} : {error: true}
+          }
+          shown.set(sub.threadId, cached)
+        }
+        if (cached.gone) {
+          log('info', `pr-poll thread=${sub.threadId} no longer available; dropping sub`)
+          if (state.prWatches.get(key) === sub) {
+            state.prWatches.delete(key)
+            await persistPrWatches(cfg)
+          }
+          return
+        }
+        if (cached.error) {
+          // Transient show failure: skip the fallback this cycle WITHOUT setting fallbackSig,
+          // so it retries next cycle.
+          showFailed = true
+        } else if (cached.thread) {
+          branch = cached.thread.branch ?? null
+        }
+      }
+      if (showFailed) {
+        // Skip the fallback; do not set fallbackSig.
+      } else if (!branch) {
+        // Show succeeded (or the thread object already had the branch field) and the branch is
+        // genuinely null/empty: record the sig so we don't retry every cycle.
+        sub.fallbackSig = sig
+        changed = true
+      } else {
+        let allOk = true
+        for (const repo of repos) {
+          if (state.prWatches.get(key) !== sub) return
+          let found
+          try {
+            found = await ghPrsForBranch(cfg, repo, branch)
+          } catch (err) {
+            log('warn', `pr-poll gh pr list failed thread=${sub.threadId} repo=${repo.repository}: ${err.message}`)
+            ghFailed = true
+            allOk = false
+            break
+          }
+          if (state.prWatches.get(key) !== sub) return
+          const threadCreatedAtMs = Date.parse(thread.createdAt ?? '')
+          for (const f of found) {
+            // Ignore older PRs that reused the branch name (createdAt before the thread's).
+            // Compare with Date.parse so different ISO formats/timezone offsets sort correctly.
+            const fCreatedAtMs = Date.parse(f.createdAt ?? '')
+            if (Number.isFinite(threadCreatedAtMs) && Number.isFinite(fCreatedAtMs) && fCreatedAtMs < threadCreatedAtMs)
+              continue
+            const idk = prIdentityKey(f)
+            const existing = knownBy.get(idk)
+            if (!existing) {
+              knownBy.set(idk, {
+                host: f.host,
+                repository: f.repository,
+                number: f.number,
+                url: f.url,
+                source: '',
+                state: f.state,
+                listed: false,
+                ghCheckedAt: now,
+              })
+              changed = true
+            } else if (existing.state !== 'merged') {
+              // Only update state (unless merged is sticky) and ghCheckedAt. Do NOT touch `listed`
+              // (it reflects T3's listing; setting it false can swallow the next transition).
+              if (existing.state !== f.state) {
+                existing.state = f.state
+                changed = true
+              }
+              existing.ghCheckedAt = now
+            }
+          }
+        }
+        if (allOk) {
+          sub.fallbackSig = sig
+          changed = true
+        }
+      }
+    }
+  }
+
+  // d. Persist if anything changed.
+  if (changed) {
+    sub.known = [...knownBy.values()]
+    if (state.prWatches.get(key) !== sub) return
+    await persistPrWatches(cfg)
+  }
+  if (state.prWatches.get(key) !== sub) return
+
+  // e. Queue: iterate known entries with state 'merged'. Payload pullRequests = all known entries
+  // sorted by repository then number.
+  const known = sub.known ?? []
+  const sortedKnown = [...known].sort((a, b) =>
+    a.repository === b.repository ? a.number - b.number : a.repository.localeCompare(b.repository),
+  )
+  let added = false
+  for (const p of known) {
+    if (p.state !== 'merged') continue
+    const eventId = prMergedEventId(sub.threadId, p)
+    if (sub.delivered.includes(eventId) || sub.pending.some((q) => q.eventId === eventId)) continue
+    const payload = buildPrMergedPayload(thread, p, sortedKnown, sub.project)
+    sub.pending.push({eventId, body: JSON.stringify(payload), attempts: 0})
+    added = true
+    log('info', `pr-poll enqueued event=${eventId} thread=${sub.threadId}`)
+  }
+  if (added) {
+    await persistPrWatches(cfg)
+  }
+  if (state.prWatches.get(key) !== sub) return
+
+  // f. Delivery (shared with the legacy path).
+  await deliverPending(cfg, sub, key)
+  if (state.prWatches.get(key) !== sub) return
+
+  // g. Lifecycle: remove when pending is empty, ≥1 known merged, openPullRequestCount === 0,
+  // and pullRequestCount <= terminal. Otherwise keep the sub armed.
+  const knownAfter = sub.known ?? []
+  const mergedCount = knownAfter.filter((p) => p.state === 'merged').length
+  const terminalAfter = knownAfter.filter((p) => p.state === 'merged' || p.state === 'closed').length
+  if (sub.pending.length === 0 && mergedCount >= 1 && openPullRequestCount === 0 && pullRequestCount <= terminalAfter) {
+    log('info', `pr-poll all known PRs resolved thread=${sub.threadId}; removing sub`)
+    state.prWatches.delete(key)
+    await persistPrWatches(cfg)
+  }
+}
+
+// Deliver pending entries oldest first. Shared by the legacy and counts paths.
+async function deliverPending(cfg, sub, key) {
   for (const pending of [...sub.pending]) {
-    // Identity-safe: bail if the sub was replaced or removed during an await.
     if (state.prWatches.get(key) !== sub) return
     const result = await postWebhook(sub.url, pending.eventId, pending.body)
     if (state.prWatches.get(key) !== sub) return
@@ -911,18 +1272,6 @@ async function prPollOne(cfg, sub, byThread, shown) {
       state.prWatches.delete(key)
       await persistPrWatches(cfg)
       return
-    }
-  }
-  // After delivering: if pending is empty, ≥1 associated PR, every one merged or closed, and ≥1 merged,
-  // remove the sub. A sub with only closed PRs, or no PRs, stays armed so a replacement PR is caught.
-  if (state.prWatches.get(key) !== sub) return
-  if (sub.pending.length === 0 && prs.length >= 1) {
-    const anyMerged = prs.some((p) => p.state === 'merged')
-    const allDone = prs.every((p) => p.state === 'merged' || p.state === 'closed')
-    if (anyMerged && allDone) {
-      log('info', `pr-poll all associated PRs merged/closed thread=${sub.threadId}; removing sub`)
-      state.prWatches.delete(key)
-      await persistPrWatches(cfg)
     }
   }
 }
@@ -1004,9 +1353,11 @@ function persistWatches(cfg) {
 
 // ─── PR merge subscription persistence ───────────────────────────────────────
 //
-// A subscription = {threadId, url, project, createdAt, delivered: [eventId…], pending: [{eventId, body, attempts}]}
-// Keyed by `${threadId}\n${url}` in state.prWatches. `body` is the exact JSON string sent on the wire so
-// retries and restarts produce byte-identical requests.
+// A subscription = {threadId, url, project, createdAt, delivered: [eventId…],
+// pending: [{eventId, body, attempts}], known: [PR…], fallbackSig: string|null}
+// Keyed by `${threadId}\n${url}` in state.prWatches. `body` is the exact JSON string sent on the
+// wire so retries and restarts produce byte-identical requests. `known`/`fallbackSig` are used
+// only on the counts path (T3 ≥ 0.1.11); old files without them still load.
 
 function prWatchKey(threadId, url) {
   return `${threadId}\n${url}`
@@ -1025,6 +1376,8 @@ async function armPrWatch(cfg, threadId, url, project) {
     createdAt: new Date().toISOString(),
     delivered: [],
     pending: [],
+    known: [],
+    fallbackSig: null,
   }
   state.prWatches.set(key, sub)
   await persistPrWatches(cfg)
@@ -1046,6 +1399,8 @@ async function loadPrWatches(cfg) {
           createdAt: s.createdAt ?? new Date().toISOString(),
           delivered: s.delivered,
           pending: s.pending,
+          known: validKnown(s.known) ? s.known : [],
+          fallbackSig: typeof s.fallbackSig === 'string' ? s.fallbackSig : null,
         })
       }
     }
@@ -1066,6 +1421,28 @@ function validPrSub(s) {
       typeof p.body !== 'string' ||
       typeof p.attempts !== 'number' ||
       !Number.isFinite(p.attempts)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+// A known entry = {host, repository, number, url, source, state, listed, ghCheckedAt}. Old files
+// without `known` (or with malformed entries) default to [].
+function validKnown(known) {
+  if (!Array.isArray(known)) return false
+  for (const p of known) {
+    if (
+      !p ||
+      typeof p.host !== 'string' ||
+      typeof p.repository !== 'string' ||
+      !Number.isInteger(p.number) ||
+      typeof p.url !== 'string' ||
+      typeof p.source !== 'string' ||
+      (p.state !== 'open' && p.state !== 'merged' && p.state !== 'closed') ||
+      typeof p.listed !== 'boolean' ||
+      typeof p.ghCheckedAt !== 'number'
     ) {
       return false
     }
@@ -1486,11 +1863,17 @@ export {
   postWebhook,
   armPrWatch,
   prPollOne,
+  prPollOneCounts,
   prPollLoop,
   loadPrWatches,
   persistPrWatches,
   prWatchKey,
   prMergedEventId,
+  ghPrState,
+  ghPrsForBranch,
+  hasCounts,
+  prIdentityKey,
+  uniqueRepos,
   createArtifactDir,
   listArtifacts,
   persistArtifacts,
