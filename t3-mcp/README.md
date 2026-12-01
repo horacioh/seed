@@ -17,8 +17,9 @@ Plain Node ESM, **zero runtime dependencies**. The single entry file `server.mjs
 - Polls watched threads and POSTs a webhook (`thread.finished` / `thread.needs_input`) when a run completes or needs
   input. The webhook payload includes the artifacts list.
 - Subscribes to PR merges: with `notifyEvents: ["pull_request.merged"]` the server polls each subscribed project's
-  threads and POSTs one event per associated PR that is merged, including PRs merged before subscribing. The
-  subscription survives run completion and restarts.
+  threads and POSTs one event per associated PR that is merged, including PRs merged before subscribing. With T3 ≥
+  0.1.11 (which lists only open PRs), it remembers each PR while T3 lists it and confirms merges on GitHub via
+  `gh pr view` / `gh pr list --head`. The subscription survives run completion and restarts.
 - Persists watches, PR subscriptions, and artifact mappings to disk so a restart resumes them.
 - Enforces a Bearer token, a project allowlist, and a webhook-prefix allowlist.
 
@@ -32,6 +33,7 @@ All settings come from environment variables (parsed once at startup):
 | `T3_MCP_HOST`               | `0.0.0.0`                     | Bind hostname.                                                                                                                 |
 | `T3_MCP_PORT`               | `3774`                        | Bind port.                                                                                                                     |
 | `T3_MCP_T3_BIN`             | `t3`                          | T3 CLI binary, or a JSON argv array (e.g. `["node","/path/fake-t3.mjs"]`).                                                     |
+| `T3_MCP_GH_BIN`             | `gh`                          | `gh` CLI binary, or a JSON argv array. Used to confirm PR merges on GitHub.                                                    |
 | `T3_MCP_PROJECTS`           | _required_                    | Comma-separated T3 project ids the agent may use. First is the default.                                                        |
 | `T3_MCP_WEBHOOK_PREFIXES`   | _(empty)_                     | Comma-separated URL prefixes a notify webhook URL must start with.                                                             |
 | `T3_MCP_STATE_DIR`          | `$HOME/.t3-mcp`               | Directory for `watches.json`, `pr-watches.json`, and `artifacts.json` (persist across restarts).                               |
@@ -39,6 +41,7 @@ All settings come from environment variables (parsed once at startup):
 | `T3_MCP_ARTIFACTS_BASE_URL` | _(derived from request Host)_ | Override the base URL for artifact download links. If unset, uses `http://<Host header of the /mcp request>`.                  |
 | `T3_MCP_POLL_SECS`          | `15`                          | Run-watch poll interval.                                                                                                       |
 | `T3_MCP_PR_POLL_SECS`       | `60`                          | PR-merge poll interval. One `thread list` per subscribed project per cycle.                                                    |
+| `T3_MCP_GH_RECHECK_SECS`    | `300`                         | How often to re-check an open PR's GitHub state via `gh pr view` while T3 still lists it open.                                 |
 | `T3_MCP_DEFAULT_PROVIDER`   | _(none)_                      | Provider instance id for `start_thread` when it names none (set with the model). Needed when the project has no default model. |
 | `T3_MCP_DEFAULT_MODEL`      | _(none)_                      | Model slug for `start_thread` when it names none.                                                                              |
 
@@ -127,10 +130,34 @@ repository lowercased because GitHub names are case-insensitive). Treat it as op
 yield the same id across retries, restarts, and re-subscriptions. It is the `Idempotency-Key` header, so the receiver
 dedupes a redelivery as a duplicate.
 
-**Detection rule.** Only `pullRequests[].state === 'merged'` counts. `settled`/`settledAt` is ignored: T3 settles a
-thread at turn end and users settle threads by hand, which routinely happens before the PR merges, and settled threads
-can still have open PRs. Closed-unmerged PRs and PRs with `source: 'stack-dismissed'` are not notified. PRs already
-merged when you subscribe are notified.
+**Detection rule.** Only a merged PR counts; closing a PR without merging it and settling a thread
+(`settled`/`settledAt`) never do. T3 settles a thread at turn end and users settle threads by hand, which routinely
+happens before the PR merges, and settled threads can still have open PRs. Layers that T3 lists as `stack-dismissed`
+never notify and are left out of `pullRequests`.
+
+T3 ≥ 0.1.11 lists only open PRs (at most 5) and reports `pullRequestCount`/`openPullRequestCount`, so t3-mcp confirms
+merges on GitHub with `gh`:
+
+- Subscribing records the PRs the thread lists at that moment, so a PR that merges before the first poll is caught as a
+  listed→absent transition on the next cycle.
+- It remembers each PR while T3 lists it, and runs `gh pr view` when T3 stops listing it and every
+  `T3_MCP_GH_RECHECK_SECS` while it is open. Only GitHub state `MERGED` counts. Closed PRs are rechecked every
+  `T3_MCP_GH_RECHECK_SECS` while the subscription is armed (a closed PR can be reopened and merged); only a merge is
+  final.
+- A PR that T3 counts but never listed open (merged before subscribing, or opened and merged between two polls) is
+  looked up by the thread's branch with `gh pr list --head`, in the repositories of PRs listed on the project's threads.
+  The branch fallback only accepts PRs authored by the account `gh` is logged in as (the account T3 opens PRs with); a
+  same-named branch in someone else's fork never matches. PRs created before the thread are ignored. The fallback
+  re-runs when the candidate repos or the thread's branch change, and at most every `T3_MCP_GH_RECHECK_SECS` while PRs
+  stay unaccounted for.
+- `gh` must be on PATH and logged in for the PR's host inside the T3 Code container (check with `gh auth status`). A
+  failed `gh` call is retried on the next cycle.
+- Not found: a PR never listed open that is not on the thread's branch (for example a hidden layer of a stack with more
+  than 5 open PRs), or one in a repository no listed PR uses. If T3 hides a dismissal entirely, a later merge of that
+  layer is still reported. The fallback only searches repos that appear among the project's listed PRs or the
+  subscription's known PRs.
+
+Older T3 output that still lists merged PRs with their state is handled as before, without `gh`.
 
 **Associated PRs** are `pullRequests` items with `source !== 'stack-dismissed'`, a string `url`, and an integer
 `number`. The `pullRequest` field is the merged PR; `pullRequests` is the same shape for every associated PR (so a
@@ -156,6 +183,8 @@ are retried every cycle with the identical body. Other 4xx drop the subscription
   them). Allowed extensions: png, jpg, jpeg, gif, webp, webm, mp4; max 50 MB each, max 20 files per thread.
 - **Threads run with the project's runtime mode** — full access for the seed project (the user chose that). The MCP
   server does not change it.
+- **GitHub**: t3-mcp only runs read-only `gh pr view` and `gh pr list` with the T3 Code container's existing `gh` login.
+  It never reads or logs the token.
 - The server never logs message contents, tokens, or the secret path segment of webhook URLs.
 
 ## Deployment recipe (T3 Code Coolify stack)
@@ -173,6 +202,9 @@ The existing file keeps working if the download fails. Add these environment var
 - `T3_MCP_WEBHOOK_PREFIXES=https://seed-agents.hhg.app/hm/api/apps/webhooks/,https://seed-agents.hhg.app/hm/api/agents/webhooks/`
 - `T3_MCP_DEFAULT_PROVIDER=acpRegistry_devin` and `T3_MCP_DEFAULT_MODEL=fusion-claude-opus-5-5-medium-sidekick-glm-5-2`
   (the seed project has no default model)
+
+t3-mcp confirms PR merges with the container's `gh` login, so `gh auth status` must succeed inside the T3 Code
+container.
 
 Both stacks (seed-agents and t3-code) get Coolify's **Connect To Predefined Network** so the agents server reaches the
 MCP server at `http://t3code-<t3 stack uuid>:3774/mcp`.
@@ -195,6 +227,6 @@ on the next cycle.
 ```sh
 cd t3-mcp
 mise x bun@1.3.10 -- bun install   # devDependency: @modelcontextprotocol/sdk for tests
-mise x bun@1.3.10 -- bun test       # 62 tests
+mise x bun@1.3.10 -- bun test       # 77 tests
 node --check server.mjs            # syntax check
 ```
