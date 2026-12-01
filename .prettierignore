@@ -2,3 +2,6 @@
 # the files are the exporter's canonical form (one block per line, ids in
 # trailing comments), which prose wrapping would break.
 hypermedia/
+
+# Verbatim copy of horacioh/skills; kept byte-identical so upstream syncs are a plain copy.
+.agents/skills/repro-before-after/

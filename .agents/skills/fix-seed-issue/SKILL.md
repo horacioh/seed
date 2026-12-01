@@ -40,11 +40,8 @@ seed-cli --json comment list "$ISSUE_HM_ID" --server http://localhost:3000
 
 ## 2. Agree on the behavior and reproduce
 
-Use [repro-before-after](https://github.com/horacioh/skills/tree/main/skills/repro-before-after) to define acceptance
-criteria, reproduce the failure, and capture before evidence. Install it with
-`npx skills add horacioh/skills --skill repro-before-after` if needed. Apply its workflow to the reported Seed target:
-
-Choose the reported target, not whichever is easiest:
+Follow [repro-before-after](../repro-before-after/SKILL.md) to define acceptance criteria, reproduce the failure, and
+capture before evidence. Apply its workflow to the reported Seed target, not whichever is easiest:
 
 - **Desktop:** real Electron with a local daemon and a disposable profile. Use `testing-seed-desktop` when available; it
   is not necessarily installed in every checkout. Use the setup notes below if unavailable.
@@ -53,7 +50,8 @@ Choose the reported target, not whichever is easiest:
 - **Mobile web:** Chrome device emulation with the reported viewport and touch settings. State the emulated device and
   browser; this is not native mobile verification.
 - **Native iOS/Android or device-specific behavior:** use an appropriate simulator/emulator/device environment; Linux
-  desktop or browser testing alone does not cover this target.
+  desktop or browser testing alone does not cover this target. If that environment is unavailable, stop and ask the user
+  for one or for device evidence. Do not claim that device emulation proves a native fix.
 
 ### Local runtime setup and recovery
 
@@ -144,17 +142,17 @@ typechecks, lint, tests, and formatting. Run relevant local CI via
 [the runbook](../../../hypermedia/contribute/local-ci.md) before pushing. Report exact commands, scope, outputs, and any
 blocked checks; do not represent targeted checks as full CI.
 
-Follow the [repro-before-after](https://github.com/horacioh/skills/tree/main/skills/repro-before-after) verification
-step on the final code, including relevant adjacent Seed behavior. Retain the before/after images or recording for
-handoff and for the issue document if the user asks for an update.
+Follow the [repro-before-after](../repro-before-after/SKILL.md) verification step on the final code, including relevant
+adjacent Seed behavior. Retain the before/after images or recording for handoff and for the issue document if the user
+asks for an update.
 
 ## 5. Update the issue document
 
 When the user asks for the issue itself to reflect the outcome, update the Seed document with a new `## Solution`
 section appended after the existing content: describe what was implemented and how it behaves, and embed the
-before/after screenshot or short recording captured in step 4 (reference it as a `file://` image in the markdown so it
-publishes to IPFS). Keep markdown image alt text free of `[[` and other link-syntax characters — the parser will emit
-the whole line as literal text instead of an image block.
+before/after screenshot or short recording captured in steps 2 and 4 (reference it as a `file://` image in the markdown
+so it publishes to IPFS). Keep markdown image alt text free of `[[` and other link-syntax characters — the parser will
+emit the whole line as literal text instead of an image block.
 
 This step needs a signing key with a WRITER capability on the issue's space account. `seed-cli key list` shows local
 keys; on headless hosts without an OS keyring, use `SEED_CLI_MNEMONIC` or `SEED_CLI_KEYFILE` for a key provisioned out
