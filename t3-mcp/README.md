@@ -132,21 +132,30 @@ dedupes a redelivery as a duplicate.
 
 **Detection rule.** Only a merged PR counts; closing a PR without merging it and settling a thread
 (`settled`/`settledAt`) never do. T3 settles a thread at turn end and users settle threads by hand, which routinely
-happens before the PR merges, and settled threads can still have open PRs. PRs with `source: 'stack-dismissed'` are not
-notified.
+happens before the PR merges, and settled threads can still have open PRs. Layers that T3 lists as `stack-dismissed`
+never notify and are left out of `pullRequests`.
 
 T3 ≥ 0.1.11 lists only open PRs (at most 5) and reports `pullRequestCount`/`openPullRequestCount`, so t3-mcp confirms
 merges on GitHub with `gh`:
 
+- Subscribing records the PRs the thread lists at that moment, so a PR that merges before the first poll is caught as a
+  listed→absent transition on the next cycle.
 - It remembers each PR while T3 lists it, and runs `gh pr view` when T3 stops listing it and every
-  `T3_MCP_GH_RECHECK_SECS` while it is open. Only GitHub state `MERGED` counts.
+  `T3_MCP_GH_RECHECK_SECS` while it is open. Only GitHub state `MERGED` counts. Closed PRs are rechecked every
+  `T3_MCP_GH_RECHECK_SECS` while the subscription is armed (a closed PR can be reopened and merged); only a merge is
+  final.
 - A PR that T3 counts but never listed open (merged before subscribing, or opened and merged between two polls) is
   looked up by the thread's branch with `gh pr list --head`, in the repositories of PRs listed on the project's threads.
-  PRs created before the thread are ignored.
+  The branch fallback only accepts PRs authored by the account `gh` is logged in as (the account T3 opens PRs with); a
+  same-named branch in someone else's fork never matches. PRs created before the thread are ignored. The fallback
+  re-runs when the candidate repos or the thread's branch change, and at most every `T3_MCP_GH_RECHECK_SECS` while PRs
+  stay unaccounted for.
 - `gh` must be on PATH and logged in for the PR's host inside the T3 Code container (check with `gh auth status`). A
   failed `gh` call is retried on the next cycle.
 - Not found: a PR never listed open that is not on the thread's branch (for example a hidden layer of a stack with more
-  than 5 open PRs), or one in a repository no listed PR uses.
+  than 5 open PRs), or one in a repository no listed PR uses. If T3 hides a dismissal entirely, a later merge of that
+  layer is still reported. The fallback only searches repos that appear among the project's listed PRs or the
+  subscription's known PRs.
 
 Older T3 output that still lists merged PRs with their state is handled as before, without `gh`.
 
@@ -218,6 +227,6 @@ on the next cycle.
 ```sh
 cd t3-mcp
 mise x bun@1.3.10 -- bun install   # devDependency: @modelcontextprotocol/sdk for tests
-mise x bun@1.3.10 -- bun test       # 70 tests
+mise x bun@1.3.10 -- bun test       # 77 tests
 node --check server.mjs            # syntax check
 ```

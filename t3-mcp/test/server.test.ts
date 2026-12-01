@@ -1335,6 +1335,15 @@ async function waitForGhCalls(cfg, n, ms = 4000) {
   for (let i = 0; i < ms / 100 && ghLog(cfg).length < n; i++) await new Promise((r) => setTimeout(r, 100))
 }
 
+// Predicate-based wait over the gh call log. Resolves when `pred(calls)` is true.
+async function waitForGhLog(cfg, pred, ms = 6000) {
+  for (let i = 0; i < ms / 100; i++) {
+    if (pred(ghLog(cfg))) return true
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  return false
+}
+
 // Parse the JSON body of an attempt (raw is a Buffer).
 function attemptBody(attempt) {
   return JSON.parse(attempt.raw.toString())
@@ -1481,8 +1490,10 @@ describe('pull_request.merged: case C — start_thread with both events', () => 
     expect(JSON.parse(receiver.attempts[0].raw.toString()).event).toBe('thread.finished')
     // watches.json no longer has the run watch, but pr-watches.json still has the sub.
     await waitForPrWatchesFile(cfg, (arr) => arr.find((w) => w.threadId === threadId))
-    const watches = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'watches.json'), 'utf8'))
-    expect(watches.find((w) => w.threadId === threadId)).toBeUndefined()
+    const runWatch = () =>
+      JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'watches.json'), 'utf8')).find((w) => w.threadId === threadId)
+    for (let i = 0; i < 40 && runWatch(); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(runWatch()).toBeUndefined()
     expect(readPrWatches(cfg).find((w) => w.threadId === threadId)).toBeDefined()
     // Add a merged PR → pull_request.merged arrives.
     updateState(cfg.statePath, (s) => {
@@ -2086,7 +2097,9 @@ function updateOpenOnlyState(statePath, fn) {
   return state
 }
 
-// A gh PR record for the fake gh state.
+// A gh PR record for the fake gh state. The default author is the fake gh login ("horacioh"),
+// so existing fallback tests keep their meaning. Pass `author: {login: 'someone-else'}` to model
+// another author's PR.
 function ghPr(number, state, overrides = {}) {
   return {
     url: `https://github.com/owner/repo/pull/${number}`,
@@ -2605,5 +2618,466 @@ describe('pull_request.merged: case O8 — gh failure for one PR does not starve
     expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(2)
     // Sub kept (it still has the unresolved #1).
     expect(readPrWatches(cfg).find((w) => w.threadId === 't-o8')).toBeDefined()
+  }, 20000)
+})
+
+// O9: author filter — a same-named branch in someone else's fork must not be adopted.
+describe('pull_request.merged: case O9 — author filter', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // Watched thread has counts 1/0 and is never listed open. branch agent/o9.
+    // A sibling thread lists an open PR in owner/repo to provide the repo hint.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o9-sib', [pr('t-o9-sib', 22, 'open')], {branch: 'agent/other'}),
+      idleThread('t-o9', [], {
+        branch: 'agent/o9',
+        createdAt: '2026-02-01T00:00:00.000Z',
+        pullRequests: [pr('t-o9', 21, 'merged')],
+      }),
+    ])
+  })
+  afterEach(async () => await stop())
+
+  test('api user fails → 0 pr list, fallbackSig null; recover → 1 event for #21, none for #20', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o9`
+    // Set gh state (apiFail, login, both PRs) BEFORE the watch_thread call, so a poll that runs
+    // between arming and setGh can't cache the login and skip the failure path.
+    setGh(cfg, (s) => {
+      s.apiFail = true
+      s.login = 'horacioh'
+      s.prs = [
+        ghPr(20, 'MERGED', {
+          createdAt: '2026-02-02T00:00:00.000Z',
+          headRefName: 'agent/o9',
+          author: {login: 'someone-else'},
+        }),
+        ghPr(21, 'MERGED', {createdAt: '2026-02-02T00:00:00.000Z', headRefName: 'agent/o9'}),
+      ]
+    })
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o9', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait for at least one `api` call to appear (the fallback attempted ghLogin).
+    await waitForGhLog(cfg, (calls) => calls.some((c) => c.argv[0] === 'api'), 6000)
+    // Then a bit more for the cycle to settle.
+    await new Promise((r) => setTimeout(r, 1500))
+    // Zero `pr list` calls that cycle (api user failed first), fallbackSig still null.
+    expect(ghLog(cfg).filter((c) => c.argv[1] === 'list').length).toBe(0)
+    expect(ghLog(cfg).filter((c) => c.argv[0] === 'api').length).toBeGreaterThanOrEqual(1)
+    const sub = readPrWatches(cfg).find((w) => w.threadId === 't-o9')
+    expect(sub).toBeDefined()
+    expect(sub.fallbackSig).toBeNull()
+    // Recover: api user succeeds.
+    setGh(cfg, (s) => {
+      s.apiFail = false
+    })
+    // Wait for exactly one event for #21.
+    await waitForAttempts(receiver, 1, 10000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(21)
+    // No event for #20 across at least 2 more cycles.
+    await new Promise((r) => setTimeout(r, 2500))
+    expect(receiver.attempts.length).toBe(1)
+  }, 20000)
+})
+
+// O10: merged before the first poll — arming seeds known, so the first poll catches the transition.
+describe('pull_request.merged: case O10 — merged before the first poll', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // `thread show` (what watch_thread reads) lists #12 open with counts 1/1; `thread list`
+    // (what polls read) returns counts 1/0 with pullRequests: [] from the start, so the first
+    // poll sees a listed→absent transition on the armed #12.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o10', [pr('t-o10', 12, 'merged')], {
+        branch: 'agent/o10',
+        showPullRequests: [pr('t-o10', 12, 'open')],
+      }),
+    ])
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(12, 'MERGED', {headRefName: 'agent/o10'})]
+    })
+  })
+  afterEach(async () => await stop())
+
+  test('watch_thread seeds known #12; first poll sees listed→absent + gh MERGED → 1 event, ≥1 pr view, 0 pr list', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o10`
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o10', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait for exactly one event for #12.
+    await waitForAttempts(receiver, 1, 8000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(12)
+    // At least one `pr view` call (the transition check).
+    expect(ghLog(cfg).filter((c) => c.argv[1] === 'view').length).toBeGreaterThanOrEqual(1)
+    // Zero `pr list` calls (the transition was caught directly, no fallback needed).
+    expect(ghLog(cfg).filter((c) => c.argv[1] === 'list').length).toBe(0)
+  }, 20000)
+})
+
+// O11: re-arm keeps history — a second watch_thread does not re-deliver or duplicate known.
+describe('pull_request.merged: case O11 — re-arm keeps history', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // Thread lists #12 and #13 open.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o11', [pr('t-o11', 12, 'open'), pr('t-o11', 13, 'open')], {branch: 'agent/o11'}),
+    ])
+  })
+  afterEach(async () => await stop())
+
+  test('#12 merges (1 event, sub stays armed for #13); re-arm → no second #12, exactly 2 known', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o11`
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o11', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait until both #12 and #13 are known with listed: true.
+    await waitForPrWatchesFile(cfg, (arr) =>
+      arr.find(
+        (w) =>
+          w.threadId === 't-o11' &&
+          w.known?.find((p) => p.number === 12 && p.listed === true) &&
+          w.known?.find((p) => p.number === 13 && p.listed === true),
+      ),
+    )
+    // #12 merges: T3 shows counts 2/1 and lists only #13; gh says MERGED.
+    updateOpenOnlyState(cfg.statePath, (s) => {
+      s.threads['t-o11'].pullRequests = [pr('t-o11', 12, 'merged'), pr('t-o11', 13, 'open')]
+    })
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(12, 'MERGED', {headRefName: 'agent/o11'}), ghPr(13, 'OPEN', {headRefName: 'agent/o11'})]
+    })
+    await waitForAttempts(receiver, 1)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(12)
+    // Sub stays armed because #13 is open.
+    expect(readPrWatches(cfg).find((w) => w.threadId === 't-o11')).toBeDefined()
+    // Call watch_thread again (show lists #13 open).
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o11', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Across at least 2 cycles: no second #12 delivery.
+    await new Promise((r) => setTimeout(r, 2500))
+    expect(receiver.attempts.length).toBe(1)
+    // Exactly 2 known entries.
+    const sub = readPrWatches(cfg).find((w) => w.threadId === 't-o11')
+    expect(sub.known.length).toBe(2)
+  }, 20000)
+})
+
+// O12: repo set changes — a later thread revealing the right repo triggers a re-run.
+describe('pull_request.merged: case O12 — repo set changes', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1, ghRecheckSecs: 3600})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // Watched thread has counts 1/0, never listed. branch agent/o12.
+    // The only other thread lists an open PR in owner/docs.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o12-sib', [pr('t-o12-sib', 30, 'open', {repository: 'owner/docs'})], {branch: 'agent/other'}),
+      idleThread('t-o12', [], {
+        branch: 'agent/o12',
+        createdAt: '2026-02-01T00:00:00.000Z',
+        pullRequests: [pr('t-o12', 31, 'merged')],
+      }),
+    ])
+  })
+  afterEach(async () => await stop())
+
+  test('first lookup in owner/docs → [] and fallbackSig set; third thread reveals owner/seed → 1 event', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o12`
+    // Fake gh: owner/docs returns [], owner/seed returns #31 MERGED by own login.
+    setGh(cfg, (s) => {
+      s.prs = [
+        ghPr(31, 'MERGED', {repository: 'owner/seed', createdAt: '2026-02-02T00:00:00.000Z', headRefName: 'agent/o12'}),
+      ]
+    })
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o12', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait for the first `pr list` call (the api user call comes first, so waitForGhCalls is not enough).
+    await waitForGhLog(cfg, (calls) => calls.some((c) => c.argv[1] === 'list'), 8000)
+    const listCalls = ghLog(cfg).filter((c) => c.argv[1] === 'list')
+    expect(listCalls.length).toBeGreaterThanOrEqual(1)
+    // The first lookup targeted owner/docs.
+    expect(listCalls[0].argv.some((a) => a === 'owner/docs')).toBe(true)
+    await new Promise((r) => setTimeout(r, 1500))
+    const sub1 = readPrWatches(cfg).find((w) => w.threadId === 't-o12')
+    expect(sub1).toBeDefined()
+    expect(sub1.fallbackSig).not.toBeNull()
+    // A third thread then lists an open PR in owner/seed.
+    updateOpenOnlyState(cfg.statePath, (s) => {
+      s.threads['t-o12-sib2'] = idleThread('t-o12-sib2', [pr('t-o12-sib2', 32, 'open', {repository: 'owner/seed'})], {
+        branch: 'agent/other2',
+      })
+    })
+    // With ghRecheckSecs=3600, the fallback must still re-run on the next poll (sig changed), and exactly one event arrives.
+    await waitForAttempts(receiver, 1, 15000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(31)
+  }, 30000)
+})
+
+// O13: bounded recheck — the fallback re-runs at most every ghRecheckSecs while the sig is unchanged.
+describe('pull_request.merged: case O13 — bounded recheck', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1, ghRecheckSecs: 4})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // Counts 1/0, a repo hint is present (sibling thread), sig stays unchanged.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o13-sib', [pr('t-o13-sib', 40, 'open')], {branch: 'agent/other'}),
+      idleThread('t-o13', [], {
+        branch: 'agent/o13',
+        createdAt: '2026-02-01T00:00:00.000Z',
+        pullRequests: [pr('t-o13', 41, 'merged')],
+      }),
+    ])
+  })
+  afterEach(async () => await stop())
+
+  test('pr list returns [] first, then own MERGED PR; gap between 1st and 2nd pr list ≥ recheck − 0.5s', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o13`
+    // pr list returns [] first.
+    setGh(cfg, (s) => {
+      s.prs = []
+    })
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o13', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait for the first `pr list` call (the api user call comes first).
+    await waitForGhLog(cfg, (calls) => calls.some((c) => c.argv[1] === 'list'), 8000)
+    const listCalls = ghLog(cfg).filter((c) => c.argv[1] === 'list')
+    expect(listCalls.length).toBeGreaterThanOrEqual(1)
+    const firstTs = listCalls[0].ts
+    // After seeing the first call, set gh to return own MERGED PR #41.
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(41, 'MERGED', {createdAt: '2026-02-02T00:00:00.000Z', headRefName: 'agent/o13'})]
+    })
+    // Wait for the event.
+    await waitForAttempts(receiver, 1, 15000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(41)
+    // The gap between the first and second `pr list` calls is at least (recheck − 0.5 s).
+    const listCallsAfter = ghLog(cfg).filter((c) => c.argv[1] === 'list')
+    expect(listCallsAfter.length).toBeGreaterThanOrEqual(2)
+    const secondTs = listCallsAfter[1].ts
+    expect(secondTs - firstTs).toBeGreaterThanOrEqual((4 - 0.5) * 1000)
+  }, 30000)
+})
+
+// O14: dismissed layer — a stack-dismissed PR that merges is never notified.
+describe('pull_request.merged: case O14 — dismissed layer', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    // A poll learns #42 (source 'agent') and #43, both open.
+    seedOpenOnlyState(cfg.statePath, [
+      idleThread('t-o14', [pr('t-o14', 42, 'open', {source: 'agent'}), pr('t-o14', 43, 'open')], {branch: 'agent/o14'}),
+    ])
+  })
+  afterEach(async () => await stop())
+
+  test('#42 dismissed+merged → no event for #42; #43 merges → payload excludes #42, sub ends', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o14`
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o14', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait until #42 and #43 are known with listed: true.
+    await waitForPrWatchesFile(cfg, (arr) =>
+      arr.find(
+        (w) =>
+          w.threadId === 't-o14' &&
+          w.known?.find((p) => p.number === 42 && p.listed === true) &&
+          w.known?.find((p) => p.number === 43 && p.listed === true),
+      ),
+    )
+    // T3 then lists #42 (open, source 'stack-dismissed') plus #43 open. Counts are 2/1 because
+    // a stack-dismissed PR is listed but not counted as open.
+    // gh pr view #42 says MERGED, and the branch fallback also returns #42 MERGED by own login.
+    updateOpenOnlyState(cfg.statePath, (s) => {
+      s.threads['t-o14'].pullRequests = [pr('t-o14', 42, 'open', {source: 'stack-dismissed'}), pr('t-o14', 43, 'open')]
+    })
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(42, 'MERGED', {headRefName: 'agent/o14'}), ghPr(43, 'OPEN', {headRefName: 'agent/o14'})]
+    })
+    // Wait ~3 cycles: no event for #42.
+    await new Promise((r) => setTimeout(r, 3500))
+    expect(receiver.attempts.length).toBe(0)
+    // known marks #42 dismissed.
+    const sub1 = readPrWatches(cfg).find((w) => w.threadId === 't-o14')
+    expect(sub1).toBeDefined()
+    const k42 = sub1.known.find((p) => p.number === 42)
+    expect(k42.dismissed).toBe(true)
+    // At least one `pr list` call happened during the dismissed phase (the fallback ran and
+    // ignored the dismissed #42 identity).
+    expect(ghLog(cfg).filter((c) => c.argv[1] === 'list').length).toBeGreaterThanOrEqual(1)
+    // Then #43 merges: T3 counts 2/0 (both non-open: #43 merged, #42 stack-dismissed-open but
+    // not counted as open); gh says MERGED for #43.
+    updateOpenOnlyState(cfg.statePath, (s) => {
+      s.threads['t-o14'].pullRequests = [
+        pr('t-o14', 42, 'open', {source: 'stack-dismissed'}),
+        pr('t-o14', 43, 'merged'),
+      ]
+    })
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(42, 'MERGED', {headRefName: 'agent/o14'}), ghPr(43, 'MERGED', {headRefName: 'agent/o14'})]
+    })
+    await waitForAttempts(receiver, 1, 10000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(43)
+    // The event payload's pullRequests must not include #42.
+    const prs = attemptBody(receiver.attempts[0]).pullRequests
+    expect(prs.find((p) => p.number === 42)).toBeUndefined()
+    expect(prs.find((p) => p.number === 43)).toBeDefined()
+    // The sub ends afterwards.
+    await waitForPrWatchesFile(cfg, (arr) => arr.find((w) => w.threadId === 't-o14') === undefined)
+    expect(readPrWatches(cfg).find((w) => w.threadId === 't-o14')).toBeUndefined()
+  }, 30000)
+})
+
+// O15: closed then merged — a closed PR is rechecked and a later merge is caught.
+describe('pull_request.merged: case O15 — closed then merged', () => {
+  let stop, base, cfg, receiver
+  beforeEach(async () => {
+    cfg = makeConfig({prPollSecs: 1, ghRecheckSecs: 2})
+    receiver = makeReceiver()
+    cfg.webhookPrefixes = [`http://127.0.0.1:${receiver.port}/hook/`]
+    const s = await startServer(cfg)
+    base = s.base
+    stop = async () => {
+      await s.stop()
+      receiver.stop()
+    }
+    seedOpenOnlyState(cfg.statePath, [idleThread('t-o15', [pr('t-o15', 12, 'open')], {branch: 'agent/o15'})])
+  })
+  afterEach(async () => await stop())
+
+  test('#12 open → closed (no event); gh MERGED later → exactly 1 event', async () => {
+    const url = `http://127.0.0.1:${receiver.port}/hook/t-o15`
+    await rpc(base, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'watch_thread',
+        arguments: {threadId: 't-o15', notifyWebhookUrl: url, notifyEvents: ['pull_request.merged']},
+      },
+    })
+    // Wait until #12 is known with listed: true.
+    await waitForPrWatchesFile(cfg, (arr) =>
+      arr.find((w) => w.threadId === 't-o15' && w.known?.find((p) => p.number === 12 && p.listed === true)),
+    )
+    // T3 stops listing it (counts 1/0); gh says CLOSED.
+    updateOpenOnlyState(cfg.statePath, (s) => {
+      s.threads['t-o15'].pullRequests = [pr('t-o15', 12, 'merged')]
+    })
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(12, 'CLOSED', {headRefName: 'agent/o15'})]
+    })
+    // Wait for the transition check → CLOSED. No event.
+    await waitForGhCalls(cfg, 1, 6000)
+    await new Promise((r) => setTimeout(r, 1500))
+    expect(receiver.attempts.length).toBe(0)
+    // gh then says MERGED, while T3 never lists it open again.
+    setGh(cfg, (s) => {
+      s.prs = [ghPr(12, 'MERGED', {headRefName: 'agent/o15'})]
+    })
+    // With a short recheck interval (2 s), exactly one event arrives.
+    await waitForAttempts(receiver, 1, 8000)
+    expect(receiver.attempts.length).toBe(1)
+    expect(attemptBody(receiver.attempts[0]).pullRequest.number).toBe(12)
   }, 20000)
 })

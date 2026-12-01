@@ -1,32 +1,38 @@
 #!/usr/bin/env node
 // Fake `gh` CLI for tests. Backed by a JSON state file (path in GH_FAKE_STATE) so tests can flip
-// a PR's GitHub state. Supports: `gh pr view <url> --json ...` and
-// `gh pr list --repo <[host/]owner/repo> --head <branch> --state all ...`.
-// When GH_FAKE_LOG is set, each invocation is appended as one JSON line {"argv":[...]}.
+// a PR's GitHub state. Supports:
+//   `gh pr view <url> --json ...`
+//   `gh pr list --repo <[host/]owner/repo> --head <branch> --state all ...`
+//   `gh api --hostname <host> user`
+// When GH_FAKE_LOG is set, each invocation is appended as one JSON line {"argv":[...],"ts":...}.
+// State shape: {prs: [...], fail: bool, failUrls: [url], apiFail: bool, login: "horacioh"}.
+// Each PR may carry an `author` ({login}) field; default author is the state's `login`.
 import * as fs from 'node:fs'
 
 const statePath = process.env.GH_FAKE_STATE
 const logPath = process.env.GH_FAKE_LOG
 
 function loadState() {
-  if (!statePath) return {prs: [], fail: false, failUrls: []}
+  if (!statePath) return {prs: [], fail: false, failUrls: [], apiFail: false, login: 'horacioh'}
   try {
     const s = JSON.parse(fs.readFileSync(statePath, 'utf8'))
-    if (!s || typeof s !== 'object') return {prs: [], fail: false, failUrls: []}
+    if (!s || typeof s !== 'object') return {prs: [], fail: false, failUrls: [], apiFail: false, login: 'horacioh'}
     return {
       prs: Array.isArray(s.prs) ? s.prs : [],
       fail: s.fail === true,
       failUrls: Array.isArray(s.failUrls) ? s.failUrls.map((u) => String(u).toLowerCase()) : [],
+      apiFail: s.apiFail === true,
+      login: typeof s.login === 'string' && s.login ? s.login : 'horacioh',
     }
   } catch {
-    return {prs: [], fail: false, failUrls: []}
+    return {prs: [], fail: false, failUrls: [], apiFail: false, login: 'horacioh'}
   }
 }
 
 function logCall(argv) {
   if (!logPath) return
   try {
-    fs.appendFileSync(logPath, JSON.stringify({argv}) + '\n')
+    fs.appendFileSync(logPath, JSON.stringify({argv, ts: Date.now()}) + '\n')
   } catch {
     // ignore
   }
@@ -54,14 +60,32 @@ for (let i = 0; i < argv.length; i++) {
   }
 }
 
-const cmd = positional[0] // 'pr'
-const sub = positional[1] // 'view' | 'list'
+const cmd = positional[0] // 'pr' | 'api'
+const sub = positional[1] // 'view' | 'list' | 'user'
+
+function prAuthor(state, pr) {
+  if (pr.author && typeof pr.author === 'object' && typeof pr.author.login === 'string') return pr.author.login
+  return state.login
+}
 
 function main() {
   const state = loadState()
   if (state.fail) {
     process.stderr.write('error connecting to api.github.com\n')
     process.exit(1)
+  }
+  if (cmd === 'api') {
+    // `gh api --hostname <host> user` → {"login": "..."}.
+    if (sub !== 'user') {
+      process.stderr.write(`fake-gh: unknown api subcommand ${sub}\n`)
+      process.exit(1)
+    }
+    if (state.apiFail) {
+      process.stderr.write('HTTP 500: Internal Server Error\n')
+      process.exit(1)
+    }
+    process.stdout.write(JSON.stringify({login: state.login}))
+    return
   }
   if (cmd !== 'pr') {
     process.stderr.write(`fake-gh: unknown command ${cmd}\n`)
@@ -88,6 +112,7 @@ function main() {
       else if (f === 'url') out.url = pr.url
       else if (f === 'createdAt') out.createdAt = pr.createdAt
       else if (f === 'headRefName') out.headRefName = pr.headRefName
+      else if (f === 'author') out.author = {login: prAuthor(state, pr)}
     }
     process.stdout.write(JSON.stringify(out))
     return
@@ -115,6 +140,7 @@ function main() {
         else if (f === 'state') o.state = p.state
         else if (f === 'createdAt') o.createdAt = p.createdAt
         else if (f === 'headRefName') o.headRefName = p.headRefName
+        else if (f === 'author') o.author = {login: prAuthor(state, p)}
       }
       return o
     })

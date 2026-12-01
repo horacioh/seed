@@ -56,9 +56,12 @@ function threadSummary(t, state) {
     updatedAt: t.updatedAt ?? '2026-01-01T00:00:00.000Z',
   }
   if (prShape) {
+    // For list, use the thread's stored pullRequests for counts. A per-thread `showPullRequests`
+    // override only affects `thread show`, not `thread list`. A stack-dismissed PR is still
+    // listed (it appears in pullRequests) but is not counted as open.
     const all = t.pullRequests ?? []
     out.pullRequestCount = all.length
-    out.openPullRequestCount = all.filter((p) => p.state === 'open').length
+    out.openPullRequestCount = all.filter((p) => p.state === 'open' && p.source !== 'stack-dismissed').length
     out.linkedPullRequest = null
   }
   return out
@@ -134,10 +137,14 @@ async function main() {
     let openPullRequestCount
     let linkedPullRequest
     if (prShape) {
-      const all = t.pullRequests ?? []
+      // A per-thread `showPullRequests` override lets `thread show` return a different PR set than
+      // `thread list` (used to model a PR that merged before the first poll). When set, the show
+      // output uses this array for both the listed PRs and the counts; list still uses the
+      // thread's stored pullRequests. A stack-dismissed PR is listed but not counted as open.
+      const all = Array.isArray(t.showPullRequests) ? t.showPullRequests : t.pullRequests ?? []
       pullRequests = all.filter((p) => p.state === 'open').slice(0, 5)
       pullRequestCount = all.length
-      openPullRequestCount = all.filter((p) => p.state === 'open').length
+      openPullRequestCount = all.filter((p) => p.state === 'open' && p.source !== 'stack-dismissed').length
       linkedPullRequest = null
     }
     const out = {

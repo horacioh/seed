@@ -517,7 +517,7 @@ async function toolStartThread(cfg, args, req) {
     armed.push('thread.finished')
   }
   if (events.includes('pull_request.merged') && normalizedUrl) {
-    await armPrWatch(cfg, threadId, normalizedUrl, project)
+    await armPrWatch(cfg, threadId, normalizedUrl, project, data.thread)
     armed.push('pull_request.merged')
   }
   return {
@@ -554,7 +554,7 @@ async function toolSendMessage(cfg, args) {
     armed.push('thread.finished')
   }
   if (events.includes('pull_request.merged') && normalizedUrl) {
-    await armPrWatch(cfg, args.threadId, normalizedUrl, before.thread?.projectId ?? '')
+    await armPrWatch(cfg, args.threadId, normalizedUrl, before.thread?.projectId ?? '', before.thread)
     armed.push('pull_request.merged')
   }
   return {threadId: args.threadId, status, watching: armed.length > 0, notifyEvents: armed}
@@ -586,7 +586,7 @@ async function toolWatchThread(cfg, args) {
     armed.push('thread.finished')
   }
   if (events.includes('pull_request.merged')) {
-    await armPrWatch(cfg, args.threadId, normalizedUrl, data.thread?.projectId ?? '')
+    await armPrWatch(cfg, args.threadId, normalizedUrl, data.thread?.projectId ?? '', data.thread)
     armed.push('pull_request.merged')
   }
   return {threadId: args.threadId, watching: true, notifyEvents: armed}
@@ -818,6 +818,24 @@ function buildPrMergedPayload(thread, pr, allPrs, project) {
 
 // ─── GitHub helpers (read-only `gh pr view` / `gh pr list`) ──────────────────
 
+// Cache of the `gh` login per lowercased host, populated on first success via
+// `gh api --hostname <host> user`. Used to filter branch-fallback results to PRs authored by
+// the account `gh` is logged in as (the account T3 opens PRs with).
+const ghLoginByHost = new Map()
+
+// Resolve the login `gh` is authenticated as on `host`. Cached per lowercased host for the
+// process lifetime after the first success. Throws on failure (caller treats it like a
+// `gh pr list` failure).
+async function ghLogin(cfg, host) {
+  const h = (host ?? '').toLowerCase()
+  if (ghLoginByHost.has(h)) return ghLoginByHost.get(h)
+  const obj = await ghJson(cfg, ['api', '--hostname', host ?? '', 'user'])
+  const login = obj?.login
+  if (typeof login !== 'string' || !login) throw new Error(`gh api user: missing login`)
+  ghLoginByHost.set(h, login)
+  return login
+}
+
 // Map a GitHub `state` string to the T3-style state used in payloads.
 function ghStateMap(s) {
   if (s === 'MERGED') return 'merged'
@@ -833,10 +851,13 @@ async function ghPrState(cfg, pr) {
 }
 
 // `gh pr list --repo <repoArg> --head <branch> --state all ...` → array of
-// {host, repository, number, url, state, createdAt} kept only where headRefName === branch.
-// repoArg = repository when host is github.com, else <host>/<repository>.
+// {host, repository, number, url, state, createdAt} kept only where headRefName === branch
+// AND the author is the account `gh` is logged in as on that host (a same-named branch in
+// someone else's fork would otherwise be adopted). repoArg = repository when host is
+// github.com, else <host>/<repository>.
 async function ghPrsForBranch(cfg, repo, branch) {
   const repoArg = repo.host === 'github.com' ? repo.repository : `${repo.host}/${repo.repository}`
+  const login = await ghLogin(cfg, repo.host)
   const arr = await ghJson(cfg, [
     'pr',
     'list',
@@ -849,11 +870,11 @@ async function ghPrsForBranch(cfg, repo, branch) {
     '--limit',
     '20',
     '--json',
-    'number,url,state,createdAt,headRefName',
+    'number,url,state,createdAt,headRefName,author',
   ])
   const list = Array.isArray(arr) ? arr : []
   return list
-    .filter((p) => p && p.headRefName === branch)
+    .filter((p) => p && p.headRefName === branch && (p.author?.login ?? '') === login)
     .map((p) => ({
       host: repo.host,
       repository: repo.repository,
@@ -867,6 +888,24 @@ async function ghPrsForBranch(cfg, repo, branch) {
 // Identity key for a known PR entry: lowercased host|repository|number.
 function prIdentityKey(p) {
   return `${(p.host ?? '').toLowerCase()}|${(p.repository ?? '').toLowerCase()}|${p.number}`
+}
+
+// Build a known-PR record from a T3 PR. `listed` reflects whether T3 currently lists it;
+// `dismissed` is set only when true (a stack-dismissed layer). Used by arming and the counts
+// path's learn/dismissed-scan steps so the record shape is defined in one place.
+function knownFromT3(p, now, {listed, dismissed} = {}) {
+  const rec = {
+    host: p.host ?? '',
+    repository: p.repository ?? '',
+    number: p.number,
+    url: p.url,
+    source: p.source ?? '',
+    state: p.state ?? 'open',
+    listed,
+    ghCheckedAt: now,
+  }
+  if (dismissed) rec.dismissed = true
+  return rec
 }
 
 // True when the thread carries the v0.1.11 counts (both pullRequestCount and openPullRequestCount
@@ -1024,21 +1063,32 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
   let changed = false
   let ghFailed = false
 
-  // a. Learn from T3's listed open PRs.
+  // 0. Dismissed stack layers: scan the raw pullRequests for valid items T3 now lists as
+  // 'stack-dismissed'. A known entry (not merged) is marked dismissed; a new one is added with
+  // the step (a) shape plus listed:false, dismissed:true so the fallback can't adopt it later.
+  // Merged entries are left alone (merged is sticky; a pending delivery stays queued).
+  const rawPrs = Array.isArray(thread?.pullRequests) ? thread.pullRequests : []
+  for (const p of rawPrs) {
+    if (!p || p.source !== 'stack-dismissed' || typeof p.url !== 'string' || !Number.isInteger(p.number)) continue
+    const idk = prIdentityKey(p)
+    const existing = knownBy.get(idk)
+    if (existing) {
+      if (existing.state !== 'merged' && !existing.dismissed) {
+        existing.dismissed = true
+        changed = true
+      }
+    } else {
+      knownBy.set(idk, knownFromT3(p, now, {listed: false, dismissed: true}))
+      changed = true
+    }
+  }
+
+  // a. Learn from T3's listed (non-dismissed) open PRs.
   for (const p of listed) {
     const idk = prIdentityKey(p)
     const existing = knownBy.get(idk)
     if (!existing) {
-      knownBy.set(idk, {
-        host: p.host ?? '',
-        repository: p.repository ?? '',
-        number: p.number,
-        url: p.url,
-        source: p.source ?? '',
-        state: p.state ?? 'open',
-        listed: true,
-        ghCheckedAt: now,
-      })
+      knownBy.set(idk, knownFromT3(p, now, {listed: true}))
       changed = true
     } else if (existing.state !== 'merged') {
       // Take T3's state unless merged is sticky.
@@ -1051,25 +1101,33 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
         existing.listed = true
         changed = true
       }
+      // T3 associates it again — clear a stale dismissal.
+      if (existing.dismissed) {
+        existing.dismissed = false
+        changed = true
+      }
     } else if (!existing.listed) {
       existing.listed = true
       changed = true
     }
   }
 
-  // b. GitHub checks for known entries still 'open'.
+  // b. GitHub checks for known entries still 'open' (skip dismissed). Closed entries are
+  // rechecked on the periodic cadence only (a closed PR can be reopened and merged); merged is
+  // final and skipped.
   for (const p of knownBy.values()) {
     if (state.prWatches.get(key) !== sub) return
-    if (p.state !== 'open') continue
+    if (p.dismissed) continue
+    if (p.state !== 'open' && p.state !== 'closed') continue
     const wasListed = p.listed === true
     const absent = !listed.some((l) => prIdentityKey(l) === prIdentityKey(p))
     const due = now - (p.ghCheckedAt ?? 0) >= cfg.ghRecheckSecs * 1000
     let shouldCheck = false
-    if (wasListed && absent) {
+    if (p.state === 'open' && wasListed && absent) {
       // Transition: T3 stopped listing it. Check now.
       shouldCheck = true
     } else if (due) {
-      // Periodic recheck (covers T3 lag and the 5-PR cap).
+      // Periodic recheck (covers T3 lag, the 5-PR cap, and closed→reopened→merged).
       shouldCheck = true
     }
     if (!shouldCheck) continue
@@ -1092,15 +1150,22 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
   }
 
   // c. Fallback for PRs T3 counts but t3-mcp never saw open (merged before subscribing, or
-  // opened and merged between polls). Only when no gh failure this cycle.
+  // opened and merged between polls). Only when no gh failure this cycle. The sig includes the
+  // candidate repos and the thread's branch, so a lookup that searched the wrong repos re-runs
+  // when another thread later reveals the right repo. Bounded recheck via fallbackAt.
   const pullRequestCount = thread.pullRequestCount ?? 0
   const openPullRequestCount = thread.openPullRequestCount ?? 0
   const knownArr = [...knownBy.values()]
-  const terminal = knownArr.filter((p) => p.state === 'merged' || p.state === 'closed').length
+  // Dismissed entries do NOT count toward terminal (we don't know if T3's pullRequestCount
+  // includes them; overcounting only costs a bounded extra lookup, undercounting could hide a
+  // real merge).
+  const terminal = knownArr.filter((p) => !p.dismissed && (p.state === 'merged' || p.state === 'closed')).length
   const unseen = pullRequestCount - openPullRequestCount - terminal
-  const sig = `${pullRequestCount}/${openPullRequestCount}`
-  if (!ghFailed && unseen > 0 && sub.fallbackSig !== sig) {
-    const repos = uniqueRepos([...knownArr, ...projectRepos])
+  const repos = uniqueRepos([...knownArr, ...projectRepos])
+  const repoKeys = repos.map((r) => `${(r.host ?? '').toLowerCase()}|${r.repository.toLowerCase()}`).sort()
+  const sig = JSON.stringify([pullRequestCount, openPullRequestCount, thread.branch ?? null, repoKeys])
+  const dueFallback = now - (sub.fallbackAt ?? 0) >= cfg.ghRecheckSecs * 1000
+  if (!ghFailed && unseen > 0 && (sub.fallbackSig !== sig || dueFallback)) {
     if (repos.length === 0) {
       // No repos to query — retry next cycle (no gh calls).
     } else {
@@ -1145,11 +1210,12 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
         }
       }
       if (showFailed) {
-        // Skip the fallback; do not set fallbackSig.
+        // Skip the fallback; do not set fallbackSig or fallbackAt.
       } else if (!branch) {
         // Show succeeded (or the thread object already had the branch field) and the branch is
-        // genuinely null/empty: record the sig so we don't retry every cycle.
+        // genuinely null/empty: record the sig so we don't retry every cycle, and bump fallbackAt.
         sub.fallbackSig = sig
+        sub.fallbackAt = now
         changed = true
       } else {
         let allOk = true
@@ -1159,6 +1225,8 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
           try {
             found = await ghPrsForBranch(cfg, repo, branch)
           } catch (err) {
+            // ghLogin failure or gh pr list failure: treat identically — skip the fallback this
+            // cycle, leave fallbackSig and fallbackAt untouched.
             log('warn', `pr-poll gh pr list failed thread=${sub.threadId} repo=${repo.repository}: ${err.message}`)
             ghFailed = true
             allOk = false
@@ -1174,7 +1242,19 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
               continue
             const idk = prIdentityKey(f)
             const existing = knownBy.get(idk)
-            if (!existing) {
+            if (existing) {
+              // Ignore fallback matches whose identity is a dismissed known entry (no state
+              // updates). Otherwise only update state (unless merged is sticky) and ghCheckedAt;
+              // do NOT touch `listed`.
+              if (existing.dismissed) continue
+              if (existing.state !== 'merged') {
+                if (existing.state !== f.state) {
+                  existing.state = f.state
+                  changed = true
+                }
+                existing.ghCheckedAt = now
+              }
+            } else {
               knownBy.set(idk, {
                 host: f.host,
                 repository: f.repository,
@@ -1186,19 +1266,12 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
                 ghCheckedAt: now,
               })
               changed = true
-            } else if (existing.state !== 'merged') {
-              // Only update state (unless merged is sticky) and ghCheckedAt. Do NOT touch `listed`
-              // (it reflects T3's listing; setting it false can swallow the next transition).
-              if (existing.state !== f.state) {
-                existing.state = f.state
-                changed = true
-              }
-              existing.ghCheckedAt = now
             }
           }
         }
         if (allOk) {
           sub.fallbackSig = sig
+          sub.fallbackAt = now
           changed = true
         }
       }
@@ -1213,14 +1286,15 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
   }
   if (state.prWatches.get(key) !== sub) return
 
-  // e. Queue: iterate known entries with state 'merged'. Payload pullRequests = all known entries
-  // sorted by repository then number.
+  // e. Queue: iterate known entries with state 'merged' (skip dismissed). Payload pullRequests =
+  // all non-dismissed known entries sorted by repository then number.
   const known = sub.known ?? []
-  const sortedKnown = [...known].sort((a, b) =>
-    a.repository === b.repository ? a.number - b.number : a.repository.localeCompare(b.repository),
-  )
+  const sortedKnown = known
+    .filter((p) => !p.dismissed)
+    .sort((a, b) => (a.repository === b.repository ? a.number - b.number : a.repository.localeCompare(b.repository)))
   let added = false
   for (const p of known) {
+    if (p.dismissed) continue
     if (p.state !== 'merged') continue
     const eventId = prMergedEventId(sub.threadId, p)
     if (sub.delivered.includes(eventId) || sub.pending.some((q) => q.eventId === eventId)) continue
@@ -1239,10 +1313,11 @@ async function prPollOneCounts(cfg, sub, thread, shown, projectRepos) {
   if (state.prWatches.get(key) !== sub) return
 
   // g. Lifecycle: remove when pending is empty, ≥1 known merged, openPullRequestCount === 0,
-  // and pullRequestCount <= terminal. Otherwise keep the sub armed.
+  // and pullRequestCount <= terminal. Dismissed entries count as resolved. Otherwise keep the
+  // sub armed.
   const knownAfter = sub.known ?? []
-  const mergedCount = knownAfter.filter((p) => p.state === 'merged').length
-  const terminalAfter = knownAfter.filter((p) => p.state === 'merged' || p.state === 'closed').length
+  const mergedCount = knownAfter.filter((p) => !p.dismissed && p.state === 'merged').length
+  const terminalAfter = knownAfter.filter((p) => p.dismissed || p.state === 'merged' || p.state === 'closed').length
   if (sub.pending.length === 0 && mergedCount >= 1 && openPullRequestCount === 0 && pullRequestCount <= terminalAfter) {
     log('info', `pr-poll all known PRs resolved thread=${sub.threadId}; removing sub`)
     state.prWatches.delete(key)
@@ -1363,25 +1438,39 @@ function prWatchKey(threadId, url) {
   return `${threadId}\n${url}`
 }
 
-async function armPrWatch(cfg, threadId, url, project) {
+async function armPrWatch(cfg, threadId, url, project, thread) {
   const key = prWatchKey(threadId, url)
-  if (state.prWatches.has(key)) {
-    // Keep the existing sub so its delivery history survives a re-arm.
-    return
+  // Keep the existing sub so its delivery history survives a re-arm.
+  let sub = state.prWatches.get(key)
+  const isNew = !sub
+  if (isNew) {
+    sub = {
+      threadId,
+      url,
+      project,
+      createdAt: new Date().toISOString(),
+      delivered: [],
+      pending: [],
+      known: [],
+      fallbackSig: null,
+      fallbackAt: 0,
+    }
+    state.prWatches.set(key, sub)
   }
-  const sub = {
-    threadId,
-    url,
-    project,
-    createdAt: new Date().toISOString(),
-    delivered: [],
-    pending: [],
-    known: [],
-    fallbackSig: null,
+  // Record the PRs the thread lists now (new or re-armed sub), so a PR that merges before the
+  // first poll is caught as a listed→absent transition.
+  const now = Date.now()
+  const knownBy = new Map((sub.known ?? []).map((p) => [prIdentityKey(p), p]))
+  let added = false
+  for (const p of associatedPrs(thread)) {
+    const idk = prIdentityKey(p)
+    if (knownBy.has(idk)) continue
+    knownBy.set(idk, knownFromT3(p, now, {listed: true}))
+    added = true
   }
-  state.prWatches.set(key, sub)
-  await persistPrWatches(cfg)
-  log('info', `pr-watch armed thread=${threadId} url=${redactUrl(url)} project=${project}`)
+  if (added) sub.known = [...knownBy.values()]
+  if (isNew || added) await persistPrWatches(cfg)
+  if (isNew) log('info', `pr-watch armed thread=${threadId} url=${redactUrl(url)} project=${project}`)
 }
 
 async function loadPrWatches(cfg) {
@@ -1401,6 +1490,7 @@ async function loadPrWatches(cfg) {
           pending: s.pending,
           known: validKnown(s.known) ? s.known : [],
           fallbackSig: typeof s.fallbackSig === 'string' ? s.fallbackSig : null,
+          fallbackAt: typeof s.fallbackAt === 'number' ? s.fallbackAt : 0,
         })
       }
     }
@@ -1428,8 +1518,8 @@ function validPrSub(s) {
   return true
 }
 
-// A known entry = {host, repository, number, url, source, state, listed, ghCheckedAt}. Old files
-// without `known` (or with malformed entries) default to [].
+// A known entry = {host, repository, number, url, source, state, listed, ghCheckedAt, dismissed?}.
+// Old files without `known` (or with malformed entries) default to [].
 function validKnown(known) {
   if (!Array.isArray(known)) return false
   for (const p of known) {
@@ -1442,7 +1532,8 @@ function validKnown(known) {
       typeof p.source !== 'string' ||
       (p.state !== 'open' && p.state !== 'merged' && p.state !== 'closed') ||
       typeof p.listed !== 'boolean' ||
-      typeof p.ghCheckedAt !== 'number'
+      typeof p.ghCheckedAt !== 'number' ||
+      (p.dismissed !== undefined && typeof p.dismissed !== 'boolean')
     ) {
       return false
     }
@@ -1871,8 +1962,10 @@ export {
   prMergedEventId,
   ghPrState,
   ghPrsForBranch,
+  ghLogin,
   hasCounts,
   prIdentityKey,
+  knownFromT3,
   uniqueRepos,
   createArtifactDir,
   listArtifacts,
