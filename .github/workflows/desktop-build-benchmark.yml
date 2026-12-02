@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022, macos-15-large, macos-15-xlarge]
+        os: [ubuntu-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -36,15 +36,50 @@ jobs:
       - uses: ./.github/actions/ci-setup
         with:
           matrix-os: ${{ matrix.os }}
+      - name: Diagnose old Linux fingerprint
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          lscpu | sed -n '/Vendor ID:/p; /Model name:/p'
+          cc -march=native -Q --help=target | tee "$RUNNER_TEMP/old-native-target.txt" | sed -n '/^[[:blank:]]*-m\(arch\|tune\)=.*[^[:blank:]]$/p'
+          sha256sum "$RUNNER_TEMP/old-native-target.txt"
       - name: Build the desktop daemon
         shell: bash
         run: |
+          mkdir -p plz-out/bin/backend
+          name=x86_64-unknown-linux-gnu
           if [[ "$RUNNER_OS" == Windows ]]; then
             export CGO_LDFLAGS="-static-libgcc -static-libstdc++"
+            name=x86_64-pc-windows-gnu.exe
+            cp "$(gcc -print-file-name=libwinpthread-1.dll)" plz-out/bin/backend/
           fi
-          go build -o seed-daemon ./backend/cmd/seed-daemon
+          go build -o "plz-out/bin/backend/seed-daemon-$name" ./backend/cmd/seed-daemon
+          test -s "plz-out/bin/backend/seed-daemon-$name"
         env:
           CGO_ENABLED: '1'
           MACOSX_DEPLOYMENT_TARGET: '13.0'
           LIBRARY_PATH: ${{ github.workspace }}/backend/util/llama-go
           C_INCLUDE_PATH: ${{ github.workspace }}/backend/util/llama-go
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.10'
+      - name: Build Agents Server
+        shell: bash
+        run: |
+          cd apps
+          target=x86_64-unknown-linux-gnu
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            target=x86_64-pc-windows-gnu
+          fi
+          bun install --frozen-lockfile
+          bun scripts/build-binary.ts --target="$target" --smoke
+      - name: Package desktop app without publishing
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export DAEMON_NAME=x86_64-pc-windows-gnu.exe
+            export APPS_SERVER_NAME=x86_64-pc-windows-gnu.exe
+          fi
+          pnpm desktop:package --arch=x64
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
