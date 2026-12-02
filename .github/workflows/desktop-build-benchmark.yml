@@ -1,0 +1,50 @@
+name: Desktop build setup benchmark
+
+on:
+  push:
+    branches: ['devin/*-desktop-build-benchmark-*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-15-large, macos-15-xlarge]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/cache@v4
+        with:
+          path: backend/llm/backends/llamacpp/models/*.gguf
+          key: gguf-model-granite-v2
+          enableCrossOsArchive: true
+      - name: Download GGUF if missing
+        shell: bash
+        run: |
+          model=backend/llm/backends/llamacpp/models/granite-embedding-107m-multilingual-Q8_0.gguf
+          if [[ ! -f "$model" ]]; then
+            mkdir -p "$(dirname "$model")"
+            curl -fSL -o "$model" 'https://huggingface.co/keisuke-miyako/granite-embedding-107m-multilingual-gguf-q8_0/resolve/main/granite-embedding-107m-multilingual-Q8_0.gguf?download=true'
+          fi
+      - uses: ./.github/actions/ci-setup
+        with:
+          matrix-os: ${{ matrix.os }}
+      - name: Build the desktop daemon
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CGO_LDFLAGS="-static-libgcc -static-libstdc++"
+          fi
+          go build -o seed-daemon ./backend/cmd/seed-daemon
+        env:
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          LIBRARY_PATH: ${{ github.workspace }}/backend/util/llama-go
+          C_INCLUDE_PATH: ${{ github.workspace }}/backend/util/llama-go
