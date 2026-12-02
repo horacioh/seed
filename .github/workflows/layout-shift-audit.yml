@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - main
+      - devin/1796253762-layout-shift-benchmark-after
     paths:
       - '.github/workflows/layout-shift-audit.yml'
       - 'frontend/**'
@@ -21,7 +22,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: layout-shift-audit
+  group: layout-shift-benchmark-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
