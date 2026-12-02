@@ -4,6 +4,8 @@ name: Desktop security e2e
 # request that touches the desktop app or its shared packages. Neither needs a packaged app.
 
 on:
+  push:
+    branches: [devin/1796252865-security-ci-benchmark]
   pull_request:
     paths:
       - 'frontend/apps/desktop/**'
