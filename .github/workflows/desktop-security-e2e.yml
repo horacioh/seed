@@ -5,7 +5,7 @@ name: Desktop security e2e
 
 on:
   push:
-    branches: [devin/1796252865-security-ci-benchmark]
+    branches: [devin/1796252975-security-ci-benchmark-after]
   pull_request:
     paths:
       - 'frontend/apps/desktop/**'
