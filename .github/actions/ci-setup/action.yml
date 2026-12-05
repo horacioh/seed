@@ -74,21 +74,21 @@ runs:
             echo "${ImageOS:-}"
             cmake --version
             case "$RUNNER_OS" in
-              Windows)
+              (Windows)
                 export PATH="/c/mingw64/bin:$PATH"
                 echo "$VULKAN_SDK"
                 gcc --version
                 g++ --version
                 gcc -march=native -Q --help=target
                 ;;
-              macOS)
+              (macOS)
                 cc --version
                 c++ --version
                 xcrun --show-sdk-version
                 sysctl -n machdep.cpu.brand_string
                 sysctl -a | awk '/^machdep\.cpu\..*features:|^hw\.optional\./' | LC_ALL=C sort
                 ;;
-              Linux)
+              (Linux)
                 gcc-12 --version
                 g++-12 --version
                 dpkg-query -W libc6-dev libstdc++-12-dev libvulkan-dev glslc libshaderc1
