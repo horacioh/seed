@@ -79,7 +79,6 @@ runs:
               echo "$VULKAN_SDK"
               gcc --version
               g++ --version
-              gcc -march=native -Q --help=target
               ;;
             macOS)
               cc --version
@@ -138,6 +137,10 @@ runs:
         cmake -G "MinGW Makefiles" -B build -S llama.cpp \
           -DGGML_VULKAN=ON \
           -DGGML_OPENMP=OFF \
+          -DGGML_NATIVE=OFF \
+          -DGGML_AVX2=ON \
+          -DGGML_AVX=ON \
+          -DGGML_AVX512=OFF \
           -DBUILD_SHARED_LIBS=OFF \
           -DLLAMA_CURL=OFF \
           -DLLAMA_BUILD_TESTS=OFF \
